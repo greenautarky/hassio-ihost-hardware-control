@@ -5,8 +5,9 @@ import IhostDevice from "./ihost_device";
 import Database from "../db/database";
 import config from "../config/config";
 import constant from "../constant";
+import logger from "../lib/logger";
 
-const database = new Database(config.DatabasePath.dirPath, config.DatabasePath.filePath);
+const database = new Database(config.DatabasePath.dirPath, config.DatabasePath.filePath, logger);
 
 const deviceLookup: Device[] = [];
 
