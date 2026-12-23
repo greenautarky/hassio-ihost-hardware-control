@@ -113,17 +113,23 @@ export default class Database {
         const tmpPath = `${this.filePath}.tmp`;
         const fd = fs.openSync(tmpPath, "w");
         try {
-            fs.writeSync(fd, dbValue);
+            // writeFileSync loops until all bytes are written; writeSync may stop short without an error.
+            fs.writeFileSync(fd, dbValue);
             fs.fsyncSync(fd);
         } finally {
             fs.closeSync(fd);
         }
         // Remember the last good version, but only if the current file really is one.
         if (fs.existsSync(this.filePath) && this.tryParse(this.filePath).value) {
-            const bakTmp = `${this.filePath}.bak.tmp`;
-            fs.rmSync(bakTmp, { force: true });
-            fs.linkSync(this.filePath, bakTmp);
-            fs.renameSync(bakTmp, `${this.filePath}.bak`);
+            // Best effort: a missing backup must not stop the save itself.
+            try {
+                const bakTmp = `${this.filePath}.bak.tmp`;
+                fs.rmSync(bakTmp, { force: true });
+                fs.linkSync(this.filePath, bakTmp);
+                fs.renameSync(bakTmp, `${this.filePath}.bak`);
+            } catch (err) {
+                this.log.error(`[Database] could not keep a backup copy of ${this.filePath}: ${err instanceof Error ? err.message : String(err)}`);
+            }
         }
         fs.renameSync(tmpPath, this.filePath);
         // Make the rename itself durable. Not fatal: the data file is already complete.

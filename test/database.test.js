@@ -127,3 +127,34 @@ test("quarantined copies are bounded to 3 (newest kept)", () => {
     assert.strictEqual(left.length, 3, left.join(","));
     assert.ok(left.some((f) => !f.startsWith("db.json.corrupt-2026-01-0")), "the newly quarantined file must survive pruning");
 });
+
+test("a short write (disk almost full) never replaces db.json with a truncated file", () => {
+    const dir = mkdir();
+    const db = new Database(dir, "db.json", quiet);
+    db.save({ deviceid: "x", entities: ["v1"] });
+    const realWrite = fs.writeSync;
+    // writeSync may write fewer bytes than asked for and only report it as a return value.
+    fs.writeSync = (fd, data) => realWrite(fd, String(data).slice(0, 10));
+    try {
+        db.save({ deviceid: "x", entities: ["v2"] });
+    } finally {
+        fs.writeSync = realWrite;
+    }
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, "db.json"), "utf8")), { x: { deviceid: "x", entities: ["v2"] } });
+});
+
+test("a failing backup copy does not block the save and is logged", () => {
+    const dir = mkdir();
+    const errors = [];
+    const db = new Database(dir, "db.json", { info() {}, error: (...a) => errors.push(a.join(" ")) });
+    db.save({ deviceid: "x", entities: ["v1"] });
+    const realLink = fs.linkSync;
+    fs.linkSync = () => { throw new Error("EPERM: hard links not supported"); };
+    try {
+        db.save({ deviceid: "x", entities: ["v2"] });
+    } finally {
+        fs.linkSync = realLink;
+    }
+    assert.deepStrictEqual(JSON.parse(fs.readFileSync(path.join(dir, "db.json"), "utf8")), { x: { deviceid: "x", entities: ["v2"] } });
+    assert.ok(errors.some((e) => e.includes("backup copy")), errors.join("\n"));
+});
