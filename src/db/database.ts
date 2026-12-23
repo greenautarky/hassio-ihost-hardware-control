@@ -6,6 +6,8 @@ export interface DbLogger {
     error(...args: unknown[]): void;
 }
 
+const MAX_CORRUPT_COPIES = 3;
+
 export default class Database {
 
     private filePath: string;
@@ -20,38 +22,92 @@ export default class Database {
         }
         this.filePath = `${dirPath}/${filePath}`;
 
-        if (fs.existsSync(this.filePath)) {
-            this.devices = this.load();
+        this.devices = this.load();
+    }
+
+    /** Parse a state file; returns null (and the reason) unless it holds a JSON object. */
+    private tryParse(path: string): { value: KeyValue | null; reason: string; chars: number } {
+        let raw: string;
+        try {
+            raw = fs.readFileSync(path, { encoding: "utf8" });
+        } catch (err) {
+            return { value: null, reason: `unreadable: ${err instanceof Error ? err.message : String(err)}`, chars: 0 };
+        }
+        try {
+            const parsed = JSON.parse(raw);
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+                return { value: parsed as KeyValue, reason: "", chars: raw.length };
+            }
+            return { value: null, reason: `top-level value is ${Array.isArray(parsed) ? "an array" : typeof parsed}, expected an object`, chars: raw.length };
+        } catch (err) {
+            return { value: null, reason: err instanceof Error ? err.message : String(err), chars: raw.length };
         }
     }
 
     /**
      * Read db.json. A file left behind by a power loss (NUL-filled, truncated, empty)
      * must never crash the add-on: the watchdog would restart it forever (Odoo #2316).
+     * Order: db.json -> db.json.bak (last good copy) -> empty defaults.
      */
     private load(): KeyValue {
-        const raw = fs.readFileSync(this.filePath, { encoding: "utf8" });
-        try {
-            const parsed = JSON.parse(raw);
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                return parsed as KeyValue;
+        const bakPath = `${this.filePath}.bak`;
+        // A leftover temp file is an interrupted write that never replaced db.json: drop it.
+        try { fs.rmSync(`${this.filePath}.tmp`, { force: true }); } catch { /* best effort */ }
+
+        let problem = "";
+        if (fs.existsSync(this.filePath)) {
+            const r = this.tryParse(this.filePath);
+            if (r.value) {
+                return r.value;
             }
-            throw new Error(`top-level value is ${Array.isArray(parsed) ? "an array" : typeof parsed}, expected an object`);
-        } catch (err) {
-            const reason = err instanceof Error ? err.message : String(err);
+            problem = `${this.filePath} (${r.chars} chars): ${r.reason}`;
             const asidePath = `${this.filePath}.corrupt-${new Date().toISOString().replace(/[:.]/g, "-")}`;
+            let moved = `moved to ${asidePath}`;
             try {
                 fs.renameSync(this.filePath, asidePath);
-                this.log.error(`[Database] CORRUPT ${this.filePath} (${raw.length} chars): ${reason}; moved to ${asidePath}, starting with an empty database`);
+                this.pruneCorruptCopies();
             } catch (mvErr) {
-                const mvReason = mvErr instanceof Error ? mvErr.message : String(mvErr);
-                this.log.error(`[Database] CORRUPT ${this.filePath} (${raw.length} chars): ${reason}; could NOT move it aside (${mvReason}), starting with an empty database anyway`);
+                moved = `could NOT move it aside (${mvErr instanceof Error ? mvErr.message : String(mvErr)})`;
             }
-            return {};
+            problem += `; ${moved}`;
+        }
+
+        if (fs.existsSync(bakPath)) {
+            const r = this.tryParse(bakPath);
+            if (r.value) {
+                if (problem) {
+                    this.log.error(`[Database] CORRUPT ${problem}; restored the last good copy ${bakPath} (loses only changes made after that copy was taken)`);
+                } else {
+                    this.log.error(`[Database] ${this.filePath} is missing; restored the last good copy ${bakPath}`);
+                }
+                return r.value;
+            }
+            this.log.error(`[Database] last good copy ${bakPath} is unusable too (${r.reason})`);
+        }
+        if (problem) {
+            this.log.error(`[Database] CORRUPT ${problem}; no usable last good copy, starting with an empty database (entities are re-created with the same ids; only saved runtime state such as the last LED colour is lost)`);
+        }
+        return {};
+    }
+
+    /** Keep at most MAX_CORRUPT_COPIES quarantined files, newest first (names sort by timestamp). */
+    private pruneCorruptCopies() {
+        const dir = this.filePath.substring(0, this.filePath.lastIndexOf("/")) || ".";
+        const prefix = `${this.filePath.substring(this.filePath.lastIndexOf("/") + 1)}.corrupt-`;
+        try {
+            const names = fs.readdirSync(dir).filter((f) => f.startsWith(prefix)).sort().reverse();
+            for (const name of names.slice(MAX_CORRUPT_COPIES)) {
+                fs.rmSync(`${dir}/${name}`, { force: true });
+            }
+        } catch (err) {
+            this.log.error(`[Database] could not prune old corrupt copies: ${err instanceof Error ? err.message : String(err)}`);
         }
     }
 
-    /** Atomic replace: write a temp file, fsync it, rename over db.json, fsync the dir. */
+    /**
+     * Atomic replace: write a temp file, fsync it, keep the previous good file as
+     * db.json.bak (hard link, atomic), rename over db.json, fsync the dir.
+     */
     private write() {
         const dbValue = JSON.stringify(this.devices);
         const tmpPath = `${this.filePath}.tmp`;
@@ -61,6 +117,13 @@ export default class Database {
             fs.fsyncSync(fd);
         } finally {
             fs.closeSync(fd);
+        }
+        // Remember the last good version, but only if the current file really is one.
+        if (fs.existsSync(this.filePath) && this.tryParse(this.filePath).value) {
+            const bakTmp = `${this.filePath}.bak.tmp`;
+            fs.rmSync(bakTmp, { force: true });
+            fs.linkSync(this.filePath, bakTmp);
+            fs.renameSync(bakTmp, `${this.filePath}.bak`);
         }
         fs.renameSync(tmpPath, this.filePath);
         // Make the rename itself durable. Not fatal: the data file is already complete.
